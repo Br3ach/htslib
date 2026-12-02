@@ -1872,8 +1872,6 @@ static int mt_queue(BGZF *fp)
 {
     mtaux_t *mt = fp->mt;
 
-    mt->block_number++;
-
     // Also updated by writer thread
     pthread_mutex_lock(&mt->job_pool_m);
     bgzf_job *j = pool_alloc(mt->job_pool);
@@ -1902,6 +1900,7 @@ static int mt_queue(BGZF *fp)
         }
     }
 
+    mt->block_number++;
     fp->block_offset = 0;
     return 0;
 
