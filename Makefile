@@ -84,6 +84,7 @@ BUILT_TEST_PROGRAMS = \
 	test/test_alloc \
 	test/test_bgzf \
 	test/test_bgzf_queue_failure \
+	test/test_vcf_index_boundary \
 	test/test_expr \
 	test/test_faidx \
 	test/test_kfunc \
@@ -712,6 +713,7 @@ check test: all $(HTSCODECS_TEST_TARGETS)
 	fi
 	test/test_bgzf test/bgziptest.txt
 	test/test_bgzf_queue_failure
+	test/test_vcf_index_boundary "$${TMPDIR:-.}/vcf-boundary-$$$$"
 	test/test-parse-reg -t test/colons.bam
 	cd test/faidx && bash ./test-faidx.sh faidx.tst
 	cd test/sam_filter && bash ./filter.sh filter.tst
@@ -806,6 +808,10 @@ test/test_bgzf_queue_failure: test/test_bgzf_queue_failure.o test/bgzf_queue_fau
 	$(CC) $(LDFLAGS) -o $@ test/test_bgzf_queue_failure.o test/bgzf_queue_fault.o libhts.a $(LIBS) -lpthread
 
 test/test_bgzf_queue_failure.o: test/test_bgzf_queue_failure.c config.h $(htslib_bgzf_h) $(htslib_sam_h) $(htslib_thread_pool_h) cram/pooled_alloc.h
+test/test_vcf_index_boundary: test/test_vcf_index_boundary.o libhts.a
+	$(CC) $(LDFLAGS) -o $@ test/test_vcf_index_boundary.o libhts.a $(LIBS) -lpthread
+
+test/test_vcf_index_boundary.o: test/test_vcf_index_boundary.c config.h $(htslib_bgzf_h) $(htslib_hts_h) $(htslib_tbx_h) $(htslib_vcf_h) $(htslib_kstring_h)
 
 test/test_expr: test/test_expr.o libhts.a
 	$(CC) $(LDFLAGS) -o $@ test/test_expr.o libhts.a $(LIBS) -lpthread
