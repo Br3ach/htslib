@@ -3878,7 +3878,15 @@ int cram_flush_container(cram_fd *fd, cram_container *c) {
 typedef struct {
     cram_fd *fd;
     cram_container *c;
+    int encode_failed;
 } cram_job;
+
+static void cram_job_cleanup(void *arg) {
+    cram_job *j = (cram_job *)arg;
+    if (!j) return;
+    cram_free_container(j->c);
+    free(j);
+}
 
 void *cram_flush_thread(void *arg) {
     cram_job *j = (cram_job *)arg;
@@ -3886,13 +3894,17 @@ void *cram_flush_thread(void *arg) {
     /* Encode the container blocks and generate compression header */
     if (0 != cram_encode_container(j->fd, j->c)) {
         hts_log_error("Call to cram_encode_container failed");
-        return NULL;
+        j->encode_failed = 1;
     }
 
-    return arg;
+    return j;
 }
 
 static int cram_flush_result(cram_fd *fd) {
+    if (fd->mode == 'w' && fd->err) {
+        errno = fd->err;
+        return -1;
+    }
     int i, ret = 0;
     hts_tpool_result *r;
     cram_container *lc = NULL;
@@ -3904,17 +3916,29 @@ static int cram_flush_result(cram_fd *fd) {
         cram_job *j = (cram_job *)hts_tpool_result_data(r);
         cram_container *c;
 
-        if (!j) {
+        if (!j || j->encode_failed) {
+            if (lc && (!j || lc != j->c))
+                cram_free_container(lc);
+            if (j) cram_job_cleanup(j);
             hts_tpool_delete_result(r, 0);
+            if (!fd->err) fd->err = EIO;
+            errno = fd->err;
             return -1;
         }
 
         fd = j->fd;
         c = j->c;
 
-        if (fd->mode == 'w')
-            if (0 != cram_flush_container2(fd, c))
-                return -1;
+        if (fd->mode == 'w' && cram_flush_container2(fd, c) != 0) {
+            int write_errno = errno ? errno : EIO;
+            if (lc && lc != c)
+                cram_free_container(lc);
+            cram_job_cleanup(j);
+            hts_tpool_delete_result(r, 0);
+            if (!fd->err) fd->err = write_errno;
+            errno = fd->err;
+            return -1;
+        }
 
         // Free the slices; filled out by encoder only
         if (c->slices) {
@@ -3957,6 +3981,11 @@ static int cram_flush_result(cram_fd *fd) {
         cram_free_container(lc);
     }
 
+    if (hts_tpool_process_is_shutdown(fd->rqueue) > 1) {
+        if (!fd->err) fd->err = EIO;
+        errno = fd->err;
+        ret = -1;
+    }
     return ret;
 }
 
@@ -4022,23 +4051,49 @@ int cram_flush_container_mt(cram_fd *fd, cram_container *c) {
 
     if (!fd->pool)
         return cram_flush_container(fd, c);
-
-    if (!(j = malloc(sizeof(*j))))
+    if (fd->err || hts_tpool_process_is_shutdown(fd->rqueue)) {
+        if (!fd->err) fd->err = EIO;
+        errno = fd->err;
         return -1;
+    }
+
+    if (!(j = malloc(sizeof(*j)))) {
+        fd->err = errno ? errno : ENOMEM;
+        return -1;
+    }
     j->fd = fd;
     j->c = c;
+    j->encode_failed = 0;
 
-    // Flush the job.  Note our encoder queue may be full, so we
-    // either have to keep trying in non-blocking mode (what we do) or
-    // use a dedicated separate thread for draining the queue.
+    // Drain results while retrying a full input queue.
     for (;;) {
+        // Detach aliases before the worker can finish and free c.
+        int was_ctr = fd->ctr == c, was_ctr_mt = fd->ctr_mt == c;
+        if (was_ctr) fd->ctr = NULL;
+        if (was_ctr_mt) fd->ctr_mt = NULL;
         errno = 0;
-        hts_tpool_dispatch2(fd->pool, fd->rqueue, cram_flush_thread, j, 1);
-        int pending = (errno == EAGAIN);
-        if (cram_flush_result(fd) != 0)
+        int submitted = hts_tpool_dispatch3(fd->pool, fd->rqueue,
+                                             cram_flush_thread, j,
+                                             cram_job_cleanup,
+                                             cram_job_cleanup, 1);
+        int dispatch_errno = errno;
+        if (submitted < 0) {
+            if (was_ctr) fd->ctr = c;
+            if (was_ctr_mt) fd->ctr_mt = c;
+        }
+        if (cram_flush_result(fd) != 0) {
+            if (submitted < 0) free(j);
+            errno = fd->err;
             return -1;
-        if (!pending)
+        }
+        if (submitted == 0)
             break;
+        if (dispatch_errno != EAGAIN) {
+            free(j);
+            if (!fd->err) fd->err = dispatch_errno ? dispatch_errno : EIO;
+            errno = fd->err;
+            return -1;
+        }
 
         hts_usleep(1000);
     }
@@ -5166,22 +5221,40 @@ int cram_seek(cram_fd *fd, off_t offset, int whence) {
 int cram_flush(cram_fd *fd) {
     if (!fd)
         return -1;
+    if (fd->mode == 'w' && fd->err) {
+        errno = fd->err;
+        return -1;
+    }
 
     int ret = 0;
 
     if (fd->mode == 'w' && fd->ctr) {
-        if(fd->ctr->slice)
-            cram_update_curr_slice(fd->ctr, fd->version);
+        cram_container *c = fd->ctr;
+        if (c->slice)
+            cram_update_curr_slice(c, fd->version);
 
-        if (-1 == cram_flush_container_mt(fd, fd->ctr))
+        if (cram_flush_container_mt(fd, c) < 0)
             ret = -1;
 
-        cram_free_container(fd->ctr);
-        if (fd->ctr_mt == fd->ctr)
-            fd->ctr_mt = NULL;
-        fd->ctr = NULL;
+        if (!fd->pool) {
+            if (fd->ctr_mt == c) fd->ctr_mt = NULL;
+            fd->ctr = NULL;
+            cram_free_container(c);
+        }
     }
 
+    if (fd->mode == 'w' && fd->pool && fd->rqueue) {
+        if (hts_tpool_process_flush(fd->rqueue) < 0 ||
+            cram_flush_result(fd) < 0 ||
+            hts_tpool_process_is_shutdown(fd->rqueue) > 1)
+            ret = -1;
+    }
+    if (ret == 0 && fd->mode == 'w' && hflush(fd->fp) < 0)
+        ret = -1;
+    if (ret < 0) {
+        if (!fd->err) fd->err = errno ? errno : EIO;
+        errno = fd->err;
+    }
     return ret;
 }
 
@@ -5268,12 +5341,16 @@ int cram_write_eof_block(cram_fd *fd) {
  */
 int cram_close(cram_fd *fd) {
     bam_list *bl, *next;
-    int i, ret = 0;
+    int i, ret = 0, saved_errno = 0;
 
     if (!fd)
         return -1;
 
-    if (fd->mode == 'w' && fd->ctr) {
+    if (fd->mode == 'w' && fd->err) {
+        ret = -1;
+        saved_errno = fd->err;
+    }
+    if (ret == 0 && fd->mode == 'w' && fd->ctr) {
         if(fd->ctr->slice)
             cram_update_curr_slice(fd->ctr, fd->version);
 
@@ -5285,13 +5362,11 @@ int cram_close(cram_fd *fd) {
         cram_drain_rqueue(fd);
 
     if (fd->pool && fd->eof >= 0 && fd->rqueue) {
-        hts_tpool_process_flush(fd->rqueue);
-
-        if (0 != cram_flush_result(fd))
+        if (hts_tpool_process_flush(fd->rqueue) < 0)
             ret = -1;
-
-        if (fd->mode == 'w')
-            fd->ctr = NULL; // prevent double freeing
+        if (cram_flush_result(fd) != 0 ||
+            hts_tpool_process_is_shutdown(fd->rqueue) > 1)
+            ret = -1;
 
         //fprintf(stderr, "CRAM: destroy queue %p\n", fd->rqueue);
 
@@ -5362,8 +5437,11 @@ int cram_close(cram_fd *fd) {
         if (bgzf_close(fd->idxfp) < 0)
             ret = -1;
 
+    if (ret < 0 && !saved_errno && fd->mode == 'w')
+        saved_errno = fd->err;
     free(fd);
 
+    if (ret < 0 && saved_errno) errno = saved_errno;
     return ret;
 }
 
@@ -5583,6 +5661,11 @@ int cram_set_voption(cram_fd *fd, enum hts_fmt_option opt, va_list args) {
                 return -1;
 
             fd->rqueue = hts_tpool_process_init(fd->pool, nthreads*2, 0);
+            if (!fd->rqueue) {
+                hts_tpool_destroy(fd->pool);
+                fd->pool = NULL;
+                return -1;
+            }
             fd->shared_ref = 1;
             fd->own_pool = 1;
         }
@@ -5593,11 +5676,14 @@ int cram_set_voption(cram_fd *fd, enum hts_fmt_option opt, va_list args) {
         htsThreadPool *p = va_arg(args, htsThreadPool *);
         if (fd->pool)
             return -2;  //already exists!
-        fd->pool = p ? p->pool : NULL;
-        if (fd->pool) {
-            fd->rqueue = hts_tpool_process_init(fd->pool,
-                                                p->qsize ? p->qsize : hts_tpool_size(fd->pool)*1.3+1,
-                                                0);
+        hts_tpool *pool = p ? p->pool : NULL;
+        if (pool) {
+            hts_tpool_process *q = hts_tpool_process_init(pool,
+                                      p->qsize ? p->qsize : hts_tpool_size(pool)*1.3+1,
+                                      0);
+            if (!q) return -1;
+            fd->pool = pool;
+            fd->rqueue = q;
         }
         fd->shared_ref = 1; // Needed to avoid clobbering ref between threads
         fd->own_pool = 0;

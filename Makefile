@@ -84,6 +84,8 @@ BUILT_TEST_PROGRAMS = \
 	test/test_alloc \
 	test/test_bgzf \
 	test/test_bgzf_queue_failure \
+	test/test_sam_close_failure \
+	test/test_cram_threaded_failure \
 	test/test_vcf_index_boundary \
 	test/test_expr \
 	test/test_faidx \
@@ -715,6 +717,8 @@ check test: all $(HTSCODECS_TEST_TARGETS)
 	fi
 	test/test_bgzf test/bgziptest.txt
 	test/test_bgzf_queue_failure
+	test/test_sam_close_failure "$${TMPDIR:-.}/sam-close-$$$$"
+	test/test_cram_threaded_failure "$${TMPDIR:-.}/cram-threaded-$$$$"
 	test/test_vcf_index_boundary "$${TMPDIR:-.}/vcf-boundary-$$$$"
 	test/test-parse-reg -t test/colons.bam
 	cd test/faidx && bash ./test-faidx.sh faidx.tst
@@ -810,6 +814,20 @@ test/test_bgzf_queue_failure: test/test_bgzf_queue_failure.o test/bgzf_queue_fau
 	$(CC) $(LDFLAGS) -o $@ test/test_bgzf_queue_failure.o test/bgzf_queue_fault.o libhts.a $(LIBS) -lpthread
 
 test/test_bgzf_queue_failure.o: test/test_bgzf_queue_failure.c config.h $(htslib_bgzf_h) $(htslib_sam_h) $(htslib_thread_pool_h) cram/pooled_alloc.h
+
+test/thread_pool_sam_fault.o: thread_pool.c config.h $(thread_pool_internal_h) $(htslib_hts_alloc_h) $(htslib_hts_log_h) $(hts_internal_h)
+	$(CC) $(CFLAGS) $(TARGET_CFLAGS) $(ALL_CPPFLAGS) -Dmalloc=sam_close_test_malloc -Dfree=sam_close_test_free -Dpthread_cond_wait=sam_close_test_cond_wait -Dpthread_cond_broadcast=sam_close_test_cond_broadcast -c -o $@ $<
+
+test/test_sam_close_failure: test/test_sam_close_failure.o test/thread_pool_sam_fault.o libhts.a
+	$(CC) $(LDFLAGS) -o $@ test/test_sam_close_failure.o test/thread_pool_sam_fault.o libhts.a $(LIBS) -lpthread
+
+test/test_sam_close_failure.o: test/test_sam_close_failure.c config.h $(htslib_sam_h) $(htslib_bgzf_h) $(htslib_kstring_h) $(htslib_hfile_h) $(thread_pool_internal_h) $(hts_internal_h)
+
+test/test_cram_threaded_failure: test/test_cram_threaded_failure.o test/thread_pool_sam_fault.o libhts.a
+	$(CC) $(LDFLAGS) -o $@ test/test_cram_threaded_failure.o test/thread_pool_sam_fault.o libhts.a $(LIBS) -lpthread
+
+test/test_cram_threaded_failure.o: test/test_cram_threaded_failure.c config.h $(htslib_sam_h) $(htslib_bgzf_h) $(htslib_kstring_h) $(thread_pool_internal_h)
+
 test/test_vcf_index_boundary: test/test_vcf_index_boundary.o libhts.a
 	$(CC) $(LDFLAGS) -o $@ test/test_vcf_index_boundary.o libhts.a $(LIBS) -lpthread
 

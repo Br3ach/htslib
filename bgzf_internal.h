@@ -74,3 +74,6 @@ int bgzf_pseek(void *fp, int64_t offset, int whence);
 
 // Wrapper for use with hts_itr_regions()
 int64_t bgzf_ptell(void *fp);
+
+// Used when the caller created the shared pool and BGZF closes after it.
+int bgzf_mt_set_own_pool(BGZF *fp);

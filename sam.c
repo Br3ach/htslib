@@ -3090,6 +3090,8 @@ static SAM_state *sam_state_create(htsFile *fp) {
 
 static int sam_format1_append(const bam_hdr_t *h, const bam1_t *b, kstring_t *str);
 static void *sam_format_worker(void *arg);
+static void cleanup_sp_bams(void *arg);
+static void cleanup_sp_lines(void *arg);
 
 static void sam_state_err(SAM_state *fd, int errcode) {
     pthread_mutex_lock(&fd->command_m);
@@ -3148,12 +3150,24 @@ int sam_state_destroy(htsFile *fp) {
             if (fp->is_write) {
                 // Dispatch the last partial block.
                 sp_bams *gb = fd->curr_bam;
-                if (!ret && gb && gb->nbams > 0 && fd->q)
-                    ret = hts_tpool_dispatch(fd->p, fd->q, sam_format_worker, gb);
+                if (!ret && gb && gb->nbams > 0 && fd->q) {
+                    gb->serial = fd->serial++;
+                    errno = 0;
+                    ret = hts_tpool_dispatch3(fd->p, fd->q, sam_format_worker,
+                                               gb, cleanup_sp_bams,
+                                               cleanup_sp_lines, 0);
+                    if (!ret)
+                        fd->curr_bam = NULL;
+                    else
+                        ret = -(errno ? errno : EIO);
+                }
 
                 // Flush and drain output
-                if (fd->q)
+                if (fd->q) {
                     hts_tpool_process_flush(fd->q);
+                    if (!ret && hts_tpool_process_is_shutdown(fd->q) > 1)
+                        ret = -EIO;
+                }
                 pthread_mutex_lock(&fd->command_m);
                 if (!ret) ret = -fd->errcode;
                 pthread_mutex_unlock(&fd->command_m);
@@ -3164,7 +3178,7 @@ int sam_state_destroy(htsFile *fp) {
                     ret = -fd->errcode;
                     // not empty but shutdown implies error
                     if (hts_tpool_process_is_shutdown(fd->q) && !ret)
-                        ret = EIO;
+                        ret = -EIO;
                     pthread_mutex_unlock(&fd->command_m);
                 }
                 if (fd->q)
@@ -3181,8 +3195,10 @@ int sam_state_destroy(htsFile *fp) {
         if (fd->q)
             hts_tpool_process_destroy(fd->q);
 
-        if (fd->own_pool && fp->format.compression == no_compression) {
-            hts_tpool_destroy(fd->p);
+        if (fd->own_pool) {
+            if (fp->format.compression != bgzf ||
+                !bgzf_mt_set_own_pool(fp->fp.bgzf))
+                hts_tpool_destroy(fd->p);
             fd->p = NULL;
         }
         pthread_mutex_destroy(&fd->lines_m);
@@ -3524,10 +3540,12 @@ static void *sam_dispatcher_write(void *vp) {
     htsFile *fp = vp;
     SAM_state *fd = fp->state;
     hts_tpool_result *r;
+    sp_lines *gl;
+    int saved_errno;
 
     // Iterates until result queue is shutdown, where it returns NULL.
     while ((r = hts_tpool_next_result_wait(fd->q))) {
-        sp_lines *gl = (sp_lines *)hts_tpool_result_data(r);
+        gl = (sp_lines *)hts_tpool_result_data(r);
         if (!gl) {
             sam_state_err(fd, ENOMEM);
             goto err;
@@ -3655,6 +3673,7 @@ static void *sam_dispatcher_write(void *vp) {
         }
 
         hts_tpool_delete_result(r, 0);
+        r = NULL;
 
         // Also updated by main thread
         pthread_mutex_lock(&fd->lines_m);
@@ -3668,7 +3687,11 @@ static void *sam_dispatcher_write(void *vp) {
     return NULL;
 
  err:
-    sam_state_err(fd, errno ? errno : EIO);
+    saved_errno = errno ? errno : EIO;
+    cleanup_sp_lines(gl);
+    hts_tpool_delete_result(r, 0);
+    sam_state_err(fd, saved_errno);
+    hts_tpool_process_shutdown(fd->q);
     return (void *)-1;
 }
 
@@ -3694,6 +3717,7 @@ static void *sam_format_worker(void *arg) {
         gl = calloc(1, sizeof(*gl));
         if (!gl) {
             sam_state_err(fd, ENOMEM);
+            sam_free_sp_bams(gb);
             return NULL;
         }
         gl->alloc = gl->data_size = 0;
@@ -3731,18 +3755,19 @@ static void *sam_format_worker(void *arg) {
     return gl;
 
  err:
-    // Possible race between this and fd->curr_bam.
-    // Easier to not free and leave it on the input list so it
-    // gets freed there instead?
-    // sam_free_sp_bams(gb);
+    sam_free_sp_bams(gb);
     if (gl) {
-        free(gl->data);
+        free(ks.s);
         free(gl);
     }
     return NULL;
 }
 
 int sam_set_thread_pool(htsFile *fp, htsThreadPool *p) {
+    if (!p || !p->pool) {
+        errno = EINVAL;
+        return -1;
+    }
     if (fp->state)
         return -2;   //already exists!
 
@@ -3750,9 +3775,12 @@ int sam_set_thread_pool(htsFile *fp, htsThreadPool *p) {
         return -1;
     SAM_state *fd = (SAM_state *)fp->state;
 
-    pthread_mutex_init(&fd->lines_m, NULL);
-    pthread_mutex_init(&fd->command_m, NULL);
-    pthread_cond_init(&fd->command_c, NULL);
+    int errcode = pthread_mutex_init(&fd->lines_m, NULL);
+    if (errcode) goto init_failed;
+    errcode = pthread_mutex_init(&fd->command_m, NULL);
+    if (errcode) goto destroy_lines_m;
+    errcode = pthread_cond_init(&fd->command_c, NULL);
+    if (errcode) goto destroy_command_m;
     fd->p = p->pool;
     int qsize = p->qsize;
     if (!qsize)
@@ -3763,10 +3791,24 @@ int sam_set_thread_pool(htsFile *fp, htsThreadPool *p) {
         return -1;
     }
 
-    if (fp->format.compression == bgzf)
-        return bgzf_thread_pool(fp->fp.bgzf, p->pool, p->qsize);
+    if (fp->format.compression == bgzf) {
+        int ret = bgzf_thread_pool(fp->fp.bgzf, p->pool, p->qsize);
+        if (ret < 0)
+            sam_state_destroy(fp);
+        return ret;
+    }
 
     return 0;
+
+ destroy_command_m:
+    pthread_mutex_destroy(&fd->command_m);
+ destroy_lines_m:
+    pthread_mutex_destroy(&fd->lines_m);
+ init_failed:
+    free(fd);
+    fp->state = NULL;
+    errno = errcode;
+    return -1;
 }
 
 int sam_set_threads(htsFile *fp, int nthreads) {
@@ -3775,6 +3817,8 @@ int sam_set_threads(htsFile *fp, int nthreads) {
 
     htsThreadPool p;
     p.pool = hts_tpool_init(nthreads);
+    if (!p.pool)
+        return -1;
     p.qsize = nthreads*2;
 
     int ret = sam_set_thread_pool(fp, &p);
@@ -4203,18 +4247,32 @@ static inline int sam_read1_sam(htsFile *fp, sam_hdr_t *h, bam1_t *b) {
             goto err_recover;
         }
 
+        // A failed dispatcher startup leaves the retained header in place.
+        if (fd->h && !fd->dispatcher_set) {
+            pthread_mutex_lock(&fd->command_m);
+            int err = fd->errcode;
+            pthread_mutex_unlock(&fd->command_m);
+            errno = err ? err : EIO;
+            return -2;
+        }
         if (!fd->h) {
             fd->h = h;
             fd->h->ref_count++;
             // Ensure hrecs is initialised now as we don't want multiple
             // threads trying to do this simultaneously.
-            if (!fd->h->hrecs && sam_hdr_fill_hrecs(fd->h) < 0)
+            if (!fd->h->hrecs && sam_hdr_fill_hrecs(fd->h) < 0) {
+                sam_state_err(fd, errno ? errno : EIO);
                 return -2;
+            }
 
             // We can only do this once we've got a header
-            if (pthread_create(&fd->dispatcher, NULL, sam_dispatcher_read,
-                               fp) != 0)
+            int err = pthread_create(&fd->dispatcher, NULL,
+                                     sam_dispatcher_read, fp);
+            if (err != 0) {
+                sam_state_err(fd, err);
+                errno = err;
                 return -2;
+            }
             fd->dispatcher_set = 1;
         }
 
@@ -4225,15 +4283,14 @@ static inline int sam_read1_sam(htsFile *fp, sam_hdr_t *h, bam1_t *b) {
 
         sp_bams *gb = fd->curr_bam;
         if (!gb) {
-            if (fd->errcode) {
-                // In case reader failed
-                errno = fd->errcode;
-                return -2;
-            }
-
             pthread_mutex_lock(&fd->command_m);
+            int err = fd->errcode;
             int cmd = fd->command;
             pthread_mutex_unlock(&fd->command_m);
+            if (err) {
+                errno = err;
+                return -2;
+            }
             if (cmd == SAM_AT_EOF)
                 return -1;
 
@@ -4247,7 +4304,11 @@ static inline int sam_read1_sam(htsFile *fp, sam_hdr_t *h, bam1_t *b) {
             pthread_mutex_lock(&fd->command_m);
             fd->command = SAM_AT_EOF;
             pthread_mutex_unlock(&fd->command_m);
-            return fd->errcode ? -2 : -1;
+            pthread_mutex_lock(&fd->command_m);
+            int err = fd->errcode;
+            pthread_mutex_unlock(&fd->command_m);
+            if (err) errno = err;
+            return err ? -2 : -1;
         }
         bam1_t *b_array = (bam1_t *)gb->bams;
         if (fd->curr_idx < gb->nbams)
@@ -4594,6 +4655,12 @@ int sam_write1(htsFile *fp, const sam_hdr_t *h, const bam1_t *b)
         if (fp->state) {
             SAM_state *fd = (SAM_state *)fp->state;
 
+            pthread_mutex_lock(&fd->command_m);
+            int write_err = fd->errcode;
+            pthread_mutex_unlock(&fd->command_m);
+            if (write_err)
+                return -write_err;
+
             // Threaded output
             if (!fd->h) {
                 // NB: discard const.  We don't actually modify sam_hdr_t here,
@@ -4607,9 +4674,13 @@ int sam_write1(htsFile *fp, const sam_hdr_t *h, const bam1_t *b)
                 fd->h = (sam_hdr_t *)h;
                 fd->h->ref_count++;
 
-                if (pthread_create(&fd->dispatcher, NULL, sam_dispatcher_write,
-                                   fp) != 0)
+                int err = pthread_create(&fd->dispatcher, NULL,
+                                         sam_dispatcher_write, fp);
+                if (err != 0) {
+                    sam_state_err(fd, err);
+                    errno = err;
                     return -2;
+                }
                 fd->dispatcher_set = 1;
             }
 
@@ -4645,25 +4716,31 @@ int sam_write1(htsFile *fp, const sam_hdr_t *h, const bam1_t *b)
                 }
             }
 
-            if (!bam_copy1(&gb->bams[gb->nbams++], b))
+            if (!bam_copy1(&gb->bams[gb->nbams], b)) {
+                sam_state_err(fd, errno ? errno : ENOMEM);
                 return -2;
+            }
+            gb->nbams++;
             gb->bam_mem += b->l_data + sizeof(*b);
 
             // Dispatch if full
             if (gb->nbams == SAM_NBAM || gb->bam_mem > SAM_NBYTES*0.8) {
                 gb->serial = fd->serial++;
                 pthread_mutex_lock(&fd->command_m);
-                if (fd->errcode != 0) {
-                    pthread_mutex_unlock(&fd->command_m);
-                    return -fd->errcode;
-                }
+                int dispatch_err = fd->errcode;
+                pthread_mutex_unlock(&fd->command_m);
+                if (dispatch_err)
+                    return -dispatch_err;
+
+                errno = 0;
                 if (hts_tpool_dispatch3(fd->p, fd->q, sam_format_worker, gb,
                                         cleanup_sp_bams,
                                         cleanup_sp_lines, 0) < 0) {
-                    pthread_mutex_unlock(&fd->command_m);
+                    dispatch_err = errno ? errno : EIO;
+                    sam_state_err(fd, dispatch_err);
+                    errno = dispatch_err;
                     return -1;
                 }
-                pthread_mutex_unlock(&fd->command_m);
                 fd->curr_bam = NULL;
             }
 

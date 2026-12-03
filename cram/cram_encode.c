@@ -3966,6 +3966,10 @@ static int process_one_read(cram_fd *fd, cram_container *c,
  *        -1 on failure
  */
 int cram_put_bam_seq(cram_fd *fd, bam_seq_t *b) {
+    if (fd->err) {
+        errno = fd->err;
+        return -1;
+    }
     cram_container *c;
     int32_t ref_id = bam_ref(b);
 

@@ -102,16 +102,16 @@ static int hts_tpool_add_result(hts_tpool_job *j, void *data) {
     DBG_OUT(stderr, "%d: Adding result to queue %p, serial %"PRId64", %d of %d\n",
             hts_tpool_worker_id(j->p), q, j->serial, q->n_output+1, q->qsize);
 
-    if (--q->n_processing == 0)
-        pthread_cond_signal(&q->none_processing_c);
-
     /* No results queue is fine if we don't want any results back */
     if (q->in_only) {
+        if (--q->n_processing == 0)
+            pthread_cond_broadcast(&q->none_processing_c);
         pthread_mutex_unlock(&q->p->pool_m);
         return 0;
     }
 
     if (!(r = malloc(sizeof(*r)))) {
+        q->shutdown = 2;
         pthread_mutex_unlock(&q->p->pool_m);
         hts_tpool_process_shutdown(q);
         return -1;
@@ -139,6 +139,8 @@ static int hts_tpool_add_result(hts_tpool_job *j, void *data) {
         DBG_OUT(stderr, "%d: Broadcast complete\n", hts_tpool_worker_id(j->p));
     }
 
+    if (--q->n_processing == 0)
+        pthread_cond_broadcast(&q->none_processing_c);
     pthread_mutex_unlock(&q->p->pool_m);
 
     return 0;
@@ -275,6 +277,8 @@ void hts_tpool_process_ref_incr(hts_tpool_process *q) {
 void hts_tpool_process_ref_decr(hts_tpool_process *q) {
     pthread_mutex_lock(&q->p->pool_m);
     if (--q->ref_count <= 0) {
+        q->no_more_input = 1;
+        hts_tpool_process_detach_locked(q->p, q);
         pthread_mutex_unlock(&q->p->pool_m);
         hts_tpool_process_destroy(q);
         return;
@@ -318,7 +322,8 @@ int hts_tpool_process_sz(hts_tpool_process *q) {
  * condition variables.
  */
 static void hts_tpool_process_shutdown_locked(hts_tpool_process *q) {
-    q->shutdown = 1;
+    if (!q->shutdown)
+        q->shutdown = 1;
     pthread_cond_broadcast(&q->output_avail_c);
     pthread_cond_broadcast(&q->input_not_full_c);
     pthread_cond_broadcast(&q->input_empty_c);
@@ -375,10 +380,14 @@ hts_tpool_process *hts_tpool_process_init(hts_tpool *p, int qsize, int in_only) 
     if (!q)
         return NULL;
 
-    pthread_cond_init(&q->output_avail_c,   NULL);
-    pthread_cond_init(&q->input_not_full_c, NULL);
-    pthread_cond_init(&q->input_empty_c,    NULL);
-    pthread_cond_init(&q->none_processing_c,NULL);
+    int errcode = pthread_cond_init(&q->output_avail_c, NULL);
+    if (errcode) goto init_failed;
+    errcode = pthread_cond_init(&q->input_not_full_c, NULL);
+    if (errcode) goto destroy_output_avail;
+    errcode = pthread_cond_init(&q->input_empty_c, NULL);
+    if (errcode) goto destroy_input_not_full;
+    errcode = pthread_cond_init(&q->none_processing_c, NULL);
+    if (errcode) goto destroy_input_empty;
 
     q->p           = p;
     q->input_head  = NULL;
@@ -403,6 +412,17 @@ hts_tpool_process *hts_tpool_process_init(hts_tpool *p, int qsize, int in_only) 
     hts_tpool_process_attach(p, q);
 
     return q;
+
+ destroy_input_empty:
+    pthread_cond_destroy(&q->input_empty_c);
+ destroy_input_not_full:
+    pthread_cond_destroy(&q->input_not_full_c);
+ destroy_output_avail:
+    pthread_cond_destroy(&q->output_avail_c);
+ init_failed:
+    free(q);
+    errno = errcode;
+    return NULL;
 }
 
 /* Deallocates memory for a thread process-queue.
@@ -520,6 +540,7 @@ static void *tpool_worker(void *arg) {
     hts_tpool_worker *w = (hts_tpool_worker *)arg;
     hts_tpool *p = w->p;
     hts_tpool_job *j;
+    hts_tpool_process *failed_q = NULL;
 
     pthread_mutex_lock(&p->pool_m);
     while (!p->shutdown) {
@@ -610,15 +631,26 @@ static void *tpool_worker(void *arg) {
             DBG_OUT(stderr, "%d: Processing queue %p, serial %"PRId64"\n",
                     hts_tpool_worker_id(j->p), q, j->serial);
 
-            if (hts_tpool_add_result(j, j->func(j->arg)) < 0)
+            void *result = j->func(j->arg);
+            if (hts_tpool_add_result(j, result) < 0) {
+                failed_q = j->q;
+                if (j->result_cleanup)
+                    j->result_cleanup(result);
+                free(j);
                 goto err;
+            }
             //memset(j, 0xbb, sizeof(*j));
             free(j);
 
             pthread_mutex_lock(&p->pool_m);
         }
         if (--q->ref_count == 0) { // we were the last user
+            // Detach before unlocking so no worker can pick this queue up.
+            q->no_more_input = 1;
+            hts_tpool_process_detach_locked(p, q);
+            pthread_mutex_unlock(&p->pool_m);
             hts_tpool_process_destroy(q);
+            pthread_mutex_lock(&p->pool_m);
         } else {
             // Out of jobs on this queue, so restart search from next one.
             // This is equivalent to "work-stealing".
@@ -648,7 +680,17 @@ static void *tpool_worker(void *arg) {
             q = q->next;
         } while (q != first);
     }
+    // Release the worker reference before a flusher can complete.
+    int destroy_q = --failed_q->ref_count == 0;
+    if (--failed_q->n_processing == 0)
+        pthread_cond_broadcast(&failed_q->none_processing_c);
+    if (destroy_q) {
+        failed_q->no_more_input = 1;
+        hts_tpool_process_detach_locked(p, failed_q);
+    }
     pthread_mutex_unlock(&p->pool_m);
+    if (destroy_q)
+        hts_tpool_process_destroy(failed_q);
     return NULL;
 }
 
@@ -724,7 +766,7 @@ static void wake_next_worker(hts_tpool_process *q, int locked) {
  *         NULL on failure
  */
 hts_tpool *hts_tpool_init(int n) {
-    int t_idx = 0;
+    int t_idx = 0, errcode = 0;
     size_t stack_size = 0;
     pthread_attr_t pattr;
     int pattr_init_done = 0;
@@ -753,10 +795,16 @@ hts_tpool *hts_tpool_init(int n) {
     p->t_stack_top = -1;
 
     pthread_mutexattr_t attr;
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&p->pool_m, &attr);
+    errcode = pthread_mutexattr_init(&attr);
+    if (errcode) goto early_cleanup;
+    errcode = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    if (errcode) {
+        pthread_mutexattr_destroy(&attr);
+        goto early_cleanup;
+    }
+    errcode = pthread_mutex_init(&p->pool_m, &attr);
     pthread_mutexattr_destroy(&attr);
+    if (errcode) goto early_cleanup;
 
     pthread_mutex_lock(&p->pool_m);
 
@@ -764,14 +812,21 @@ hts_tpool *hts_tpool_init(int n) {
     // for example MacOS which defaults to 512Kb, this is not big enough
     // for some of the rANS codecs.
 
-    if (pthread_attr_init(&pattr) < 0)
+    if ((errcode = pthread_attr_init(&pattr)) != 0) {
+        errno = errcode;
         goto cleanup;
+    }
     pattr_init_done = 1;
-    if (pthread_attr_getstacksize(&pattr, &stack_size) < 0)
+    if ((errcode = pthread_attr_getstacksize(&pattr, &stack_size)) != 0) {
+        errno = errcode;
         goto cleanup;
+    }
     if (stack_size < HTS_MIN_THREAD_STACK) {
-        if (pthread_attr_setstacksize(&pattr, HTS_MIN_THREAD_STACK) < 0)
+        if ((errcode = pthread_attr_setstacksize(&pattr,
+                                                HTS_MIN_THREAD_STACK)) != 0) {
+            errno = errcode;
             goto cleanup;
+        }
     }
 
     for (t_idx = 0; t_idx < n; t_idx++) {
@@ -779,9 +834,17 @@ hts_tpool *hts_tpool_init(int n) {
         p->t_stack[t_idx] = 0;
         w->p = p;
         w->idx = t_idx;
-        pthread_cond_init(&w->pending_c, NULL);
-        if (0 != pthread_create(&w->tid, &pattr, tpool_worker, w))
+        errcode = pthread_cond_init(&w->pending_c, NULL);
+        if (errcode) {
+            errno = errcode;
             goto cleanup;
+        }
+        errcode = pthread_create(&w->tid, &pattr, tpool_worker, w);
+        if (errcode) {
+            pthread_cond_destroy(&w->pending_c);
+            errno = errcode;
+            goto cleanup;
+        }
     }
 
     pthread_mutex_unlock(&p->pool_m);
@@ -812,6 +875,13 @@ hts_tpool *hts_tpool_init(int n) {
         errno = save_errno;
         return NULL;
     }
+
+ early_cleanup:
+    free(p->t_stack);
+    free(p->t);
+    free(p);
+    errno = errcode;
+    return NULL;
 }
 
 /*
@@ -855,6 +925,12 @@ int hts_tpool_dispatch3(hts_tpool *p, hts_tpool_process *q,
 
     DBG_OUT(stderr, "Dispatching job for queue %p, serial %"PRId64"\n",
             q, q->curr_serial);
+
+    if (q->shutdown) {
+        pthread_mutex_unlock(&p->pool_m);
+        errno = EIO;
+        return -1;
+    }
 
     if ((q->no_more_input || q->n_input >= q->qsize) && nonblock == 1) {
         pthread_mutex_unlock(&p->pool_m);

@@ -1781,23 +1781,51 @@ int bgzf_thread_pool(BGZF *fp, hts_tpool *pool, int qsize) {
     if (!mt->job_pool)
         goto err;
 
-    pthread_mutex_init(&mt->job_pool_m, NULL);
-    pthread_mutex_init(&mt->command_m, NULL);
-    pthread_mutex_init(&mt->idx_m, NULL);
-    pthread_cond_init(&mt->command_c, NULL);
+    int errcode = pthread_mutex_init(&mt->job_pool_m, NULL);
+    if (errcode) goto destroy_job_pool;
+    errcode = pthread_mutex_init(&mt->command_m, NULL);
+    if (errcode) goto destroy_job_pool_m;
+    errcode = pthread_mutex_init(&mt->idx_m, NULL);
+    if (errcode) goto destroy_command_m;
+    errcode = pthread_cond_init(&mt->command_c, NULL);
+    if (errcode) goto destroy_idx_m;
     mt->flush_pending = 0;
     mt->jobs_pending = 0;
     mt->free_block = fp->uncompressed_block; // currently in-use block
     mt->block_address = fp->block_address;
-    pthread_create(&mt->io_task, NULL,
-                   fp->is_write ? bgzf_mt_writer : bgzf_mt_reader, fp);
+    errcode = pthread_create(&mt->io_task, NULL,
+                             fp->is_write ? bgzf_mt_writer : bgzf_mt_reader,
+                             fp);
+    if (errcode) goto destroy_command_c;
 
     return 0;
 
+ destroy_command_c:
+    pthread_cond_destroy(&mt->command_c);
+ destroy_idx_m:
+    pthread_mutex_destroy(&mt->idx_m);
+ destroy_command_m:
+    pthread_mutex_destroy(&mt->command_m);
+ destroy_job_pool_m:
+    pthread_mutex_destroy(&mt->job_pool_m);
+ destroy_job_pool:
+    pool_destroy(mt->job_pool);
+    errno = errcode;
  err:
+    if (mt->out_queue) {
+        hts_tpool_process_ref_decr(mt->out_queue);
+        hts_tpool_process_destroy(mt->out_queue);
+    }
     free(mt);
     fp->mt = NULL;
     return -1;
+}
+
+int bgzf_mt_set_own_pool(BGZF *fp) {
+    if (!fp || !fp->mt)
+        return 0;
+    fp->mt->own_pool = 1;
+    return 1;
 }
 
 int bgzf_mt(BGZF *fp, int n_threads, int n_sub_blks)
