@@ -84,6 +84,7 @@ BUILT_TEST_PROGRAMS = \
 	test/test_alloc \
 	test/test_bgzf \
 	test/test_bgzf_queue_failure \
+	test/test_bgzf_encode_failure \
 	test/test_sam_close_failure \
 	test/test_cram_threaded_failure \
 	test/test_vcf_index_boundary \
@@ -717,6 +718,10 @@ check test: all $(HTSCODECS_TEST_TARGETS)
 	fi
 	test/test_bgzf test/bgziptest.txt
 	test/test_bgzf_queue_failure
+	@scratch="$$(mktemp -d ./bgzf-encode.XXXXXX)" || exit 1; \
+	trap 'rm -f -- "$$scratch"/case.[12].[01].bgz "$$scratch"/case.[12].[01].bgz.gzi "$$scratch"/case.vcf.[12].[01].vcf.gz "$$scratch"/case.vcf.[12].[01].vcf.gz.tbi; rmdir -- "$$scratch" || exit 1' 0; \
+	trap 'exit 129' 1; trap 'exit 130' 2; trap 'exit 143' 15; \
+	test/test_bgzf_encode_failure "$$scratch/case"
 	test/test_sam_close_failure "$${TMPDIR:-.}/sam-close-$$$$"
 	test/test_cram_threaded_failure "$${TMPDIR:-.}/cram-threaded-$$$$"
 	test/test_vcf_index_boundary "$${TMPDIR:-.}/vcf-boundary-$$$$"
@@ -814,6 +819,14 @@ test/test_bgzf_queue_failure: test/test_bgzf_queue_failure.o test/bgzf_queue_fau
 	$(CC) $(LDFLAGS) -o $@ test/test_bgzf_queue_failure.o test/bgzf_queue_fault.o libhts.a $(LIBS) -lpthread
 
 test/test_bgzf_queue_failure.o: test/test_bgzf_queue_failure.c config.h $(htslib_bgzf_h) $(htslib_sam_h) $(htslib_thread_pool_h) cram/pooled_alloc.h
+
+test/bgzf_encode_fault.o: bgzf.c config.h $(htslib_hts_h) $(htslib_bgzf_h) $(htslib_hfile_h) $(htslib_thread_pool_h) $(htslib_hts_alloc_h) $(htslib_hts_endian_h) cram/pooled_alloc.h $(hts_internal_h) $(bgzf_internal_h) $(htslib_khash_h)
+	$(CC) $(CFLAGS) $(TARGET_CFLAGS) $(ALL_CPPFLAGS) -DBGZF_TEST_COMPRESS -c -o $@ $<
+
+test/test_bgzf_encode_failure: test/test_bgzf_encode_failure.o test/bgzf_encode_fault.o libhts.a
+	$(CC) $(LDFLAGS) -o $@ test/test_bgzf_encode_failure.o test/bgzf_encode_fault.o libhts.a $(LIBS) -lpthread
+
+test/test_bgzf_encode_failure.o: test/test_bgzf_encode_failure.c config.h $(htslib_bgzf_h) $(htslib_hfile_h) $(htslib_hts_h) $(htslib_kstring_h) $(htslib_tbx_h) $(htslib_vcf_h)
 
 test/thread_pool_sam_fault.o: thread_pool.c config.h $(thread_pool_internal_h) $(htslib_hts_alloc_h) $(htslib_hts_log_h) $(hts_internal_h)
 	$(CC) $(CFLAGS) $(TARGET_CFLAGS) $(ALL_CPPFLAGS) -Dmalloc=sam_close_test_malloc -Dfree=sam_close_test_free -Dpthread_cond_wait=sam_close_test_cond_wait -Dpthread_cond_broadcast=sam_close_test_cond_broadcast -c -o $@ $<
