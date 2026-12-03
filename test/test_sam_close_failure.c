@@ -85,8 +85,8 @@ void *sam_close_test_malloc(size_t size)
 {
     int fail = 0;
     pthread_mutex_lock(&test_m);
-    if (size == sizeof(hts_tpool_result) && fail_result) {
-        fail_result = 0;
+    if (size == sizeof(hts_tpool_result) && fail_result > 0) {
+        fail_result--;
         fault_hits++;
         fail = 1;
     } else if (size == sizeof(hts_tpool) && fail_pool) {
@@ -202,6 +202,257 @@ static void pool_result_cleanup(void *data)
     cleanup_calls++;
     pthread_mutex_unlock(&test_m);
     free(data);
+}
+
+static pthread_cond_t reentry_c = PTHREAD_COND_INITIALIZER;
+static hts_tpool_process *reentry_q;
+static int reentry_started, reentry_release, reentry_entered;
+static int reentry_target, reentry_done, reentry_destroy, reentry_bad;
+static int reentry_watchdog_done;
+
+static void *reentry_watchdog(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 10000; i++) {
+        pthread_mutex_lock(&test_m);
+        int done = reentry_watchdog_done;
+        pthread_mutex_unlock(&test_m);
+        if (done) return NULL;
+        hts_usleep(1000);
+    }
+    pthread_mutex_lock(&test_m);
+    fprintf(stderr, "same-queue cleanup timed out: target=%d destroy=%d started=%d released=%d entered=%d done=%d\n",
+            reentry_target, reentry_destroy, reentry_started, reentry_release,
+            reentry_entered, reentry_done);
+    pthread_mutex_unlock(&test_m);
+    fflush(stderr);
+    _Exit(1);
+}
+
+static void *reentry_job(void *arg)
+{
+    free(arg);
+    pthread_mutex_lock(&test_m);
+    reentry_started++;
+    pthread_cond_broadcast(&reentry_c);
+    while (!reentry_release) pthread_cond_wait(&reentry_c, &test_m);
+    pthread_mutex_unlock(&test_m);
+    return malloc(32);
+}
+
+static void reentry_result_cleanup(void *data)
+{
+    pthread_mutex_lock(&test_m);
+    reentry_entered++;
+    pthread_cond_broadcast(&reentry_c);
+    while (reentry_entered < reentry_target)
+        pthread_cond_wait(&reentry_c, &test_m);
+    int destroy = reentry_destroy;
+    pthread_mutex_unlock(&test_m);
+
+    if (destroy)
+        hts_tpool_process_destroy(reentry_q);
+    else if (hts_tpool_process_flush(reentry_q) != 0) {
+        pthread_mutex_lock(&test_m);
+        reentry_bad = 1;
+        pthread_mutex_unlock(&test_m);
+    }
+
+    free(data);
+    pthread_mutex_lock(&test_m);
+    reentry_done++;
+    pthread_cond_broadcast(&reentry_c);
+    pthread_mutex_unlock(&test_m);
+}
+
+static int test_same_queue_cleanup(int jobs, int destroy)
+{
+    hts_tpool *pool = hts_tpool_init(jobs);
+    hts_tpool_process *q = pool ? hts_tpool_process_init(pool, jobs+2, 0) : NULL;
+    pthread_t watchdog;
+    int armed_watchdog = 0, ok = pool && q, before = faults();
+    pthread_mutex_lock(&test_m);
+    reentry_q = q;
+    reentry_started = reentry_release = reentry_entered = reentry_done = 0;
+    reentry_target = jobs;
+    reentry_destroy = destroy;
+    reentry_bad = reentry_watchdog_done = 0;
+    pthread_mutex_unlock(&test_m);
+    if (ok && pthread_create(&watchdog, NULL, reentry_watchdog, NULL) == 0)
+        armed_watchdog = 1;
+    else ok = 0;
+    // The scheduler starts a second worker only when more than one job
+    // remains queued.  Leave one extra job pending in the two-worker case.
+    int submitted = jobs > 1 ? jobs+1 : jobs;
+    for (int i = 0; ok && i < submitted; i++) {
+        void *arg = malloc(1);
+        if (!arg || hts_tpool_dispatch3(pool, q, reentry_job, arg, free,
+                                       reentry_result_cleanup, 0) < 0) {
+            free(arg);
+            ok = 0;
+        }
+        if (ok && jobs > 1 && i == 0) {
+            pthread_mutex_lock(&test_m);
+            while (reentry_started == 0)
+                pthread_cond_wait(&reentry_c, &test_m);
+            pthread_mutex_unlock(&test_m);
+            // Ensure the other worker has gone idle before queuing enough
+            // work to make the scheduler wake it.
+            int waiting = 0;
+            for (int attempt = 0; attempt < 10000; attempt++) {
+                pthread_mutex_lock(&pool->pool_m);
+                waiting = pool->nwaiting;
+                pthread_mutex_unlock(&pool->pool_m);
+                if (waiting) break;
+                hts_usleep(1000);
+            }
+            if (!waiting) ok = 0;
+        }
+    }
+    if (ok) {
+        pthread_mutex_lock(&test_m);
+        while (reentry_started < jobs)
+            pthread_cond_wait(&reentry_c, &test_m);
+        fail_result = jobs;
+        reentry_release = 1;
+        pthread_cond_broadcast(&reentry_c);
+        pthread_mutex_unlock(&test_m);
+    }
+    if (ok && !destroy && hts_tpool_process_flush(q) != 0) ok = 0;
+    if (ok && destroy) {
+        pthread_mutex_lock(&test_m);
+        while (reentry_done < jobs)
+            pthread_cond_wait(&reentry_c, &test_m);
+        pthread_mutex_unlock(&test_m);
+    }
+    if (!ok) {
+        pthread_mutex_lock(&test_m);
+        reentry_release = 1;
+        pthread_cond_broadcast(&reentry_c);
+        pthread_mutex_unlock(&test_m);
+    }
+    if ((!destroy || !ok) && q) hts_tpool_process_destroy(q);
+    if (pool) hts_tpool_destroy(pool);
+    pthread_mutex_lock(&test_m);
+    if (reentry_done != jobs || reentry_bad) ok = 0;
+    reentry_watchdog_done = 1;
+    pthread_mutex_unlock(&test_m);
+    if (armed_watchdog) pthread_join(watchdog, NULL);
+    if (faults() != before+jobs || live_allocations()) ok = 0;
+    if (!ok) fprintf(stderr, "same-queue cleanup test failed: jobs=%d destroy=%d\n",
+                     jobs, destroy);
+    return ok ? 0 : -1;
+}
+
+static pthread_cond_t mixed_c = PTHREAD_COND_INITIALIZER;
+static hts_tpool_process *mixed_q;
+static int mixed_started, mixed_release_failure, mixed_release_success;
+static int mixed_cleanup_entered, mixed_cleanup_done;
+
+static void *mixed_job(void *arg)
+{
+    int id = (int)(intptr_t)arg;
+    pthread_mutex_lock(&test_m);
+    if (id < 3) {
+        mixed_started++;
+        pthread_cond_broadcast(&mixed_c);
+        while (!(id == 1 ? mixed_release_failure : mixed_release_success))
+            pthread_cond_wait(&mixed_c, &test_m);
+    }
+    pthread_mutex_unlock(&test_m);
+    return malloc(32);
+}
+
+static void mixed_result_cleanup(void *data)
+{
+    pthread_mutex_lock(&test_m);
+    mixed_cleanup_entered = 1;
+    pthread_cond_broadcast(&mixed_c);
+    pthread_mutex_unlock(&test_m);
+    int ret = hts_tpool_process_flush(mixed_q);
+    free(data);
+    pthread_mutex_lock(&test_m);
+    if (ret != 0) reentry_bad = 1;
+    mixed_cleanup_done = 1;
+    pthread_cond_broadcast(&mixed_c);
+    pthread_mutex_unlock(&test_m);
+}
+
+static int test_cleanup_waits_for_successful_peer(void)
+{
+    hts_tpool *pool = hts_tpool_init(2);
+    hts_tpool_process *q = pool ? hts_tpool_process_init(pool, 4, 0) : NULL;
+    pthread_t watchdog;
+    int armed_watchdog = 0, ok = pool && q, before = faults();
+    pthread_mutex_lock(&test_m);
+    mixed_q = q;
+    mixed_started = mixed_release_failure = mixed_release_success = 0;
+    mixed_cleanup_entered = mixed_cleanup_done = 0;
+    reentry_bad = reentry_watchdog_done = 0;
+    observed_wait = q ? &q->none_processing_c : NULL;
+    observed_queue = q;
+    observed_n = 0;
+    pthread_mutex_unlock(&test_m);
+    if (ok && pthread_create(&watchdog, NULL, reentry_watchdog, NULL) == 0)
+        armed_watchdog = 1;
+    else ok = 0;
+    if (ok && hts_tpool_dispatch3(pool, q, mixed_job, (void *)(intptr_t)1,
+                                   NULL, mixed_result_cleanup, 0) < 0) ok = 0;
+    if (ok) {
+        pthread_mutex_lock(&test_m);
+        while (mixed_started < 1) pthread_cond_wait(&mixed_c, &test_m);
+        pthread_mutex_unlock(&test_m);
+        int waiting = 0;
+        for (int attempt = 0; attempt < 10000; attempt++) {
+            pthread_mutex_lock(&pool->pool_m);
+            waiting = pool->nwaiting;
+            pthread_mutex_unlock(&pool->pool_m);
+            if (waiting) break;
+            hts_usleep(1000);
+        }
+        if (!waiting) ok = 0;
+    }
+    if (ok && hts_tpool_dispatch3(pool, q, mixed_job, (void *)(intptr_t)2,
+                                   NULL, pool_result_cleanup, 0) < 0) ok = 0;
+    if (ok && hts_tpool_dispatch3(pool, q, mixed_job, (void *)(intptr_t)3,
+                                   NULL, pool_result_cleanup, 0) < 0) ok = 0;
+    if (ok) {
+        pthread_mutex_lock(&test_m);
+        while (mixed_started < 2) pthread_cond_wait(&mixed_c, &test_m);
+        fail_result = 1;
+        mixed_release_failure = 1;
+        pthread_cond_broadcast(&mixed_c);
+        while (!mixed_cleanup_entered) pthread_cond_wait(&mixed_c, &test_m);
+        pthread_mutex_unlock(&test_m);
+        int observed = 0;
+        for (int attempt = 0; attempt < 10000; attempt++) {
+            pthread_mutex_lock(&test_m);
+            observed = observed_n;
+            pthread_mutex_unlock(&test_m);
+            if (observed) break;
+            hts_usleep(1000);
+        }
+        if (!observed) ok = 0;
+    }
+    pthread_mutex_lock(&test_m);
+    mixed_release_failure = mixed_release_success = 1;
+    pthread_cond_broadcast(&mixed_c);
+    pthread_mutex_unlock(&test_m);
+    if (ok && hts_tpool_process_flush(q) != 0) ok = 0;
+    pthread_mutex_lock(&test_m);
+    if (!mixed_cleanup_done || reentry_bad) ok = 0;
+    observed_wait = NULL;
+    observed_queue = NULL;
+    pthread_mutex_unlock(&test_m);
+    if (q) hts_tpool_process_destroy(q);
+    if (pool) hts_tpool_destroy(pool);
+    pthread_mutex_lock(&test_m);
+    reentry_watchdog_done = 1;
+    pthread_mutex_unlock(&test_m);
+    if (armed_watchdog) pthread_join(watchdog, NULL);
+    if (faults() != before+1 || live_allocations()) ok = 0;
+    if (!ok) fprintf(stderr, "mixed success and cleanup test failed\n");
+    return ok ? 0 : -1;
 }
 
 static int test_pool_cleanup(void)
@@ -426,6 +677,9 @@ static int test_pool_two_flushers_on_failed_result(void)
     pthread_cond_broadcast(&job_c);
     pthread_mutex_unlock(&test_m);
     if (ok && wait_for_observed(2, 1) < 0) ok = 0;
+    pthread_mutex_lock(&test_m);
+    if (flusher_done != 0) ok = 0;
+    pthread_mutex_unlock(&test_m);
     if (pool) {
         pthread_mutex_lock(&pool->pool_m);
         pthread_mutex_unlock(&pool->pool_m);
@@ -884,19 +1138,24 @@ static int test_setup_failure(const char *prefix, int queue)
     samFile *out = sam_open(path, queue ? "wz" : "w");
     sam_hdr_t *h = sam_hdr_init();
     int ok = out && h, before = faults(), thread_result = 0;
+    int thread_errno = 0;
     if (ok && (sam_hdr_add_line(h, "SQ", "SN", "chr1", "LN", "1000", NULL) < 0 ||
                sam_hdr_write(out, h) < 0)) ok = 0;
     if (ok) {
         arm_setup_fault(queue);
+        errno = 0;
         thread_result = hts_set_threads(out, 2);
+        thread_errno = errno;
     }
     int close_result = out ? sam_close(out) : -1;
+    int close_errno = errno;
     sam_hdr_destroy(h);
-    if (thread_result >= 0 || close_result < 0 || faults() != before+1 ||
+    if (thread_result >= 0 || thread_errno != ENOMEM ||
+        close_result < 0 || faults() != before+1 ||
         live_allocations()) ok = 0;
     if (remove_artifact(path) < 0) ok = 0;
-    if (!ok) fprintf(stderr, "threaded SAM setup failure %d failed: setup=%d close=%d faults=%d live=%d\n",
-                     queue, thread_result, close_result, faults()-before,
+    if (!ok) fprintf(stderr, "threaded SAM setup failure %d failed: setup=%d errno=%d close=%d close_errno=%d faults=%d live=%d\n",
+                     queue, thread_result, thread_errno, close_result, close_errno, faults()-before,
                      live_allocations());
     return ok ? 0 : -1;
 }
@@ -907,6 +1166,10 @@ int main(int argc, char **argv)
     if (test_sam_case(argv[1], 0, 0, 1, 0) < 0) return 1;
     if (test_sam_case(argv[1], 0, 0, 1, 1) < 0) return 1;
     if (test_pool_cleanup() < 0) return 1;
+    if (test_same_queue_cleanup(1, 0) < 0) return 1;
+    if (test_same_queue_cleanup(2, 0) < 0) return 1;
+    if (test_same_queue_cleanup(1, 1) < 0) return 1;
+    if (test_cleanup_waits_for_successful_peer() < 0) return 1;
     if (test_pool_release(0) < 0) return 1;
     if (test_pool_release(1) < 0) return 1;
     if (test_pool_two_flushers_on_failed_result() < 0) return 1;

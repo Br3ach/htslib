@@ -3234,6 +3234,8 @@ int sam_state_destroy(htsFile *fp) {
 
     free(fp->state);
     fp->state = NULL;
+    if (ret < 0)
+        errno = -ret;
     return ret;
 }
 
@@ -3793,8 +3795,11 @@ int sam_set_thread_pool(htsFile *fp, htsThreadPool *p) {
 
     if (fp->format.compression == bgzf) {
         int ret = bgzf_thread_pool(fp->fp.bgzf, p->pool, p->qsize);
-        if (ret < 0)
+        if (ret < 0) {
+            int saved_errno = errno;
             sam_state_destroy(fp);
+            errno = saved_errno;
+        }
         return ret;
     }
 
@@ -4658,8 +4663,10 @@ int sam_write1(htsFile *fp, const sam_hdr_t *h, const bam1_t *b)
             pthread_mutex_lock(&fd->command_m);
             int write_err = fd->errcode;
             pthread_mutex_unlock(&fd->command_m);
-            if (write_err)
+            if (write_err) {
+                errno = write_err;
                 return -write_err;
+            }
 
             // Threaded output
             if (!fd->h) {
@@ -4729,8 +4736,10 @@ int sam_write1(htsFile *fp, const sam_hdr_t *h, const bam1_t *b)
                 pthread_mutex_lock(&fd->command_m);
                 int dispatch_err = fd->errcode;
                 pthread_mutex_unlock(&fd->command_m);
-                if (dispatch_err)
+                if (dispatch_err) {
+                    errno = dispatch_err;
                     return -dispatch_err;
+                }
 
                 errno = 0;
                 if (hts_tpool_dispatch3(fd->p, fd->q, sam_format_worker, gb,

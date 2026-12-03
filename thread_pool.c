@@ -104,7 +104,7 @@ static int hts_tpool_add_result(hts_tpool_job *j, void *data) {
 
     /* No results queue is fine if we don't want any results back */
     if (q->in_only) {
-        if (--q->n_processing == 0)
+        if (--q->n_processing == 0 || q->n_cleanup)
             pthread_cond_broadcast(&q->none_processing_c);
         pthread_mutex_unlock(&q->p->pool_m);
         return 0;
@@ -139,7 +139,7 @@ static int hts_tpool_add_result(hts_tpool_job *j, void *data) {
         DBG_OUT(stderr, "%d: Broadcast complete\n", hts_tpool_worker_id(j->p));
     }
 
-    if (--q->n_processing == 0)
+    if (--q->n_processing == 0 || q->n_cleanup)
         pthread_cond_broadcast(&q->none_processing_c);
     pthread_mutex_unlock(&q->p->pool_m);
 
@@ -400,6 +400,7 @@ hts_tpool_process *hts_tpool_process_init(hts_tpool *p, int qsize, int in_only) 
     q->n_input     = 0;
     q->n_output    = 0;
     q->n_processing= 0;
+    q->n_cleanup   = 0;
     q->qsize       = qsize;
     q->in_only     = in_only;
     q->shutdown    = 0;
@@ -541,6 +542,7 @@ static void *tpool_worker(void *arg) {
     hts_tpool *p = w->p;
     hts_tpool_job *j;
     hts_tpool_process *failed_q = NULL;
+    int cleanup_active = 0;
 
     pthread_mutex_lock(&p->pool_m);
     while (!p->shutdown) {
@@ -634,8 +636,18 @@ static void *tpool_worker(void *arg) {
             void *result = j->func(j->arg);
             if (hts_tpool_add_result(j, result) < 0) {
                 failed_q = j->q;
-                if (j->result_cleanup)
+                if (j->result_cleanup) {
+                    // Keep the job in n_processing until cleanup completes.
+                    // A cleanup callback may flush its own queue, so mark
+                    // this worker while still retaining its queue reference.
+                    pthread_mutex_lock(&p->pool_m);
+                    w->cleanup_queue = failed_q;
+                    failed_q->n_cleanup++;
+                    pthread_cond_broadcast(&failed_q->none_processing_c);
+                    pthread_mutex_unlock(&p->pool_m);
                     j->result_cleanup(result);
+                    cleanup_active = 1;
+                }
                 free(j);
                 goto err;
             }
@@ -672,6 +684,10 @@ static void *tpool_worker(void *arg) {
 #endif
     // Hard failure, so shutdown all queues
     pthread_mutex_lock(&p->pool_m);
+    if (cleanup_active) {
+        w->cleanup_queue = NULL;
+        failed_q->n_cleanup--;
+    }
     hts_tpool_process *first = p->q_head, *q = first;
     if (q) {
         do {
@@ -682,8 +698,8 @@ static void *tpool_worker(void *arg) {
     }
     // Release the worker reference before a flusher can complete.
     int destroy_q = --failed_q->ref_count == 0;
-    if (--failed_q->n_processing == 0)
-        pthread_cond_broadcast(&failed_q->none_processing_c);
+    --failed_q->n_processing;
+    pthread_cond_broadcast(&failed_q->none_processing_c);
     if (destroy_q) {
         failed_q->no_more_input = 1;
         hts_tpool_process_detach_locked(p, failed_q);
@@ -834,6 +850,7 @@ hts_tpool *hts_tpool_init(int n) {
         p->t_stack[t_idx] = 0;
         w->p = p;
         w->idx = t_idx;
+        w->cleanup_queue = NULL;
         errcode = pthread_cond_init(&w->pending_c, NULL);
         if (errcode) {
             errno = errcode;
@@ -1024,6 +1041,18 @@ int hts_tpool_process_flush(hts_tpool_process *q) {
     // Drains the queue
     pthread_mutex_lock(&p->pool_m);
 
+    // A worker cleaning up a failed result may flush or destroy its own
+    // queue.  It cannot wait for itself, but external callers must still
+    // wait until every cleanup callback has finished.
+    int self_cleanup = 0;
+    for (i = 0; i < p->tsize; i++) {
+        if (p->t[i].cleanup_queue == q &&
+            pthread_equal(p->t[i].tid, pthread_self())) {
+            self_cleanup = 1;
+            break;
+        }
+    }
+
     // Wake up everything for the final sprint!
     for (i = 0; i < p->tsize; i++)
         if (p->t_stack[i])
@@ -1039,7 +1068,7 @@ int hts_tpool_process_flush(hts_tpool_process *q) {
     // When shutdown, we won't be launching more, but we can still
     // wait for any processing jobs complete.
     if (q->shutdown) {
-        while (q->n_processing)
+        while (q->n_processing > (self_cleanup ? q->n_cleanup : 0))
             pthread_cond_wait(&q->none_processing_c, &p->pool_m);
     }
 

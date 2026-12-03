@@ -1765,6 +1765,7 @@ int bgzf_thread_pool(BGZF *fp, hts_tpool *pool, int qsize) {
         return -2;  //already exists!
 
     mtaux_t *mt;
+    int saved_errno;
     mt = (mtaux_t*)calloc(1, sizeof(mtaux_t));
     if (!mt) return -1;
     fp->mt = mt;
@@ -1812,12 +1813,14 @@ int bgzf_thread_pool(BGZF *fp, hts_tpool *pool, int qsize) {
     pool_destroy(mt->job_pool);
     errno = errcode;
  err:
+    saved_errno = errno ? errno : EIO;
     if (mt->out_queue) {
         hts_tpool_process_ref_decr(mt->out_queue);
         hts_tpool_process_destroy(mt->out_queue);
     }
     free(mt);
     fp->mt = NULL;
+    errno = saved_errno;
     return -1;
 }
 

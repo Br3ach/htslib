@@ -3878,7 +3878,7 @@ int cram_flush_container(cram_fd *fd, cram_container *c) {
 typedef struct {
     cram_fd *fd;
     cram_container *c;
-    int encode_failed;
+    int encode_error;
 } cram_job;
 
 static void cram_job_cleanup(void *arg) {
@@ -3892,9 +3892,10 @@ void *cram_flush_thread(void *arg) {
     cram_job *j = (cram_job *)arg;
 
     /* Encode the container blocks and generate compression header */
+    errno = 0;
     if (0 != cram_encode_container(j->fd, j->c)) {
+        j->encode_error = errno ? errno : EIO;
         hts_log_error("Call to cram_encode_container failed");
-        j->encode_failed = 1;
     }
 
     return j;
@@ -3916,12 +3917,13 @@ static int cram_flush_result(cram_fd *fd) {
         cram_job *j = (cram_job *)hts_tpool_result_data(r);
         cram_container *c;
 
-        if (!j || j->encode_failed) {
+        if (!j || j->encode_error) {
+            int encode_error = j ? j->encode_error : EIO;
             if (lc && (!j || lc != j->c))
                 cram_free_container(lc);
             if (j) cram_job_cleanup(j);
             hts_tpool_delete_result(r, 0);
-            if (!fd->err) fd->err = EIO;
+            if (!fd->err) fd->err = encode_error;
             errno = fd->err;
             return -1;
         }
@@ -4063,7 +4065,7 @@ int cram_flush_container_mt(cram_fd *fd, cram_container *c) {
     }
     j->fd = fd;
     j->c = c;
-    j->encode_failed = 0;
+    j->encode_error = 0;
 
     // Drain results while retrying a full input queue.
     for (;;) {
