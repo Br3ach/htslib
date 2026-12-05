@@ -3423,8 +3423,12 @@ static void *sam_dispatcher_read(void *vp) {
         if (nbytes < 0) {
             sam_state_err(fd, errno ? errno : EIO);
             goto err;
-        } else if (nbytes == 0)
+        } else if (nbytes == 0 && !line_frag) {
             break; // EOF
+        } else if (nbytes == 0) {
+            l->data[line_frag] = '\n';
+            l->data_size++;
+        }
         l->data_size += nbytes;
 
         // trim to last \n. Maybe \r\n, but that's still fine
@@ -3474,6 +3478,8 @@ static void *sam_dispatcher_read(void *vp) {
         }
         l = NULL;  // Now "owned" by sam_parse_worker()
         pthread_mutex_unlock(&fd->command_m);
+        if (nbytes == 0)
+            break;
     }
 
     // Submit a NULL sp_bams entry to act as an EOF marker

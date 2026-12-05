@@ -47,6 +47,7 @@ run_test('test_multi_ref',$opts,4);
 
 run_test('test_view',$opts,0);
 run_test('test_view',$opts,4);
+run_test('test_sam_final_fragment',$opts);
 
 run_test('test_MD',$opts);
 
@@ -707,6 +708,40 @@ sub test_multi_ref
         passed($opts, "multi-ref conversions");
     } else {
         failed($opts, "multi-ref conversions", "$test_view_failures subtests failed");
+    }
+}
+
+sub test_sam_final_fragment
+{
+    my ($opts) = @_;
+    my $sam = "$$opts{tmp}/sam-final-fragment.sam";
+    my $bgzf = "$sam.gz";
+    open(my $out, '>', $sam) or die "Cannot create $sam: $!\n";
+    print $out "\@HD\tVN:1.6\n\@SQ\tSN:chr1\tLN:1000000\n";
+    my $first = "r0000\t0\tchr1\t1\t60\t1M\t*\t0\t0\tA\tI\n";
+    my $middle = join('', map { "r$_\t0\tchr1\t1\t60\t1M\t*\t0\t0\tA\tI\n" }
+                           map { sprintf('%04d', $_) } 2..1000);
+    my $last = "r1001\t0\tchr1\t1\t60\t1M\t*\t0\t0\tA\tI";
+    my $prefix = "r0001\t0\tchr1\t1\t60\t1M\t*\t0\t0\tA\tI\tZZ:Z:";
+    my $padding = 240000 - length($first) - length($prefix) - 1
+                 - length($middle) - length($last);
+    die "Invalid final-fragment fixture size\n" if $padding < 0;
+    print $out $first, $prefix, ('A' x $padding), "\n", $middle, $last;
+    close($out) or die "Cannot close $sam: $!\n";
+
+    my ($compressed) = _cmd("$$opts{bin}/bgzip -c $sam > $bgzf");
+    my ($serial_status, $serial) = _cmd("$$opts{path}/test_view -S $bgzf");
+    my ($thread_status, $threaded) = _cmd("$$opts{path}/test_view -\@4 -S $bgzf");
+    my @names = $serial =~ /^(r\d{4})\t/gm;
+    my @thread_names = $threaded =~ /^(r\d{4})\t/gm;
+    my $expected = join(',', map { sprintf('r%04d', $_) } 0..1001);
+    if ($compressed == 0 && $serial_status == 0 && $thread_status == 0
+        && $serial eq $threaded && join(',', @names) eq $expected) {
+        passed($opts, 'threaded SAM final fragment');
+    } else {
+        failed($opts, 'threaded SAM final fragment',
+               "compression=$compressed serial=$serial_status threaded=$thread_status " .
+               "serial_records=" . scalar(@names) . " threaded_records=" . scalar(@thread_names));
     }
 }
 
