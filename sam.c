@@ -4242,6 +4242,7 @@ static inline int sam_read1_sam(htsFile *fp, sam_hdr_t *h, bam1_t *b) {
         if (!gb) {
             pthread_mutex_lock(&fd->command_m);
             int err = fd->errcode;
+            int cmd = fd->command;
             pthread_mutex_unlock(&fd->command_m);
             if (err) {
                 // In case reader failed
@@ -4249,15 +4250,17 @@ static inline int sam_read1_sam(htsFile *fp, sam_hdr_t *h, bam1_t *b) {
                 return -2;
             }
 
-            pthread_mutex_lock(&fd->command_m);
-            int cmd = fd->command;
-            pthread_mutex_unlock(&fd->command_m);
             if (cmd == SAM_AT_EOF)
                 return -1;
 
             hts_tpool_result *r = hts_tpool_next_result_wait(fd->q);
-            if (!r)
+            if (!r) {
+                pthread_mutex_lock(&fd->command_m);
+                err = fd->errcode;
+                pthread_mutex_unlock(&fd->command_m);
+                if (err) errno = err;
                 return -2;
+            }
             fd->curr_bam = gb = (sp_bams *)hts_tpool_result_data(r);
             hts_tpool_delete_result(r, 0);
         }
