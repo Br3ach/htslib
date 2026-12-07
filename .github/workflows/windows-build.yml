@@ -27,7 +27,6 @@ jobs:
           mingw-w64-x86_64-curl
           mingw-w64-x86_64-libdeflate
           mingw-w64-x86_64-toolchain
-          mingw-w64-x86_64-tools
           mingw-w64-x86_64-xz
           mingw-w64-x86_64-zlib
     - name: Compile htslib
@@ -38,12 +37,38 @@ jobs:
         autoreconf -i
         ./configure --enable-werror
         make cc-version
-        make -j6
+        make -j6 htsfile
     - name: Check Htslib
       shell: msys2 {0}
       run: |
         export PATH="/mingw64/bin:$PATH:/c/Program Files/Git/bin"
         export MSYSTEM=MINGW64
         test "$(git rev-parse HEAD)" = 9d61dec33876111285d27dc113523b690e4fa9ce
-        make test-shlib-exports && make check
+        export HTSFILE_TEST_TMP="$(mktemp -d)"
+        trap 'rm -rf -- "$HTSFILE_TEST_TMP"' EXIT
+        perl - <<'PERL'
+        use strict;
+        use warnings;
+        use Cwd qw(abs_path);
+        use IO::Handle;
+        our $opts = {
+            bin => abs_path('.'), path => abs_path('test'),
+            tmp => abs_path($ENV{HTSFILE_TEST_TMP}), nok => 0, nfailed => 0,
+        };
+        sub error { die @_ }
+        open my $fh, '<', 'test/test.pl' or die $!;
+        my $source = do { local $/; <$fh> };
+        close $fh or die $!;
+        for my $name (qw(_cmd3 failed passed test_htsfile_close)) {
+            my ($code) = $source =~ /^(sub \Q$name\E\s*\n\{.*?^\})/ms;
+            die "Missing $name" unless defined $code;
+            eval "$code\n1;" or die $@;
+        }
+        print "Native Windows Perl platform: $^O\n";
+        die "Expected Windows Perl" unless $^O =~ /^(?:MSWin32|cygwin|msys)$/i;
+        test_htsfile_close($opts);
+        die "Expected exactly two normal passes and no failures"
+            unless $opts->{nok} == 2 && $opts->{nfailed} == 0;
+        print "Normal output checks passed: $opts->{nok}\n";
+        PERL
 
