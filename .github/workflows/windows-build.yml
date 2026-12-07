@@ -13,6 +13,7 @@ jobs:
       # This is actions/checkout@v6.0.2
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       with:
+        ref: 9d61dec33876111285d27dc113523b690e4fa9ce
         submodules: true
         persist-credentials: false
     - name: Set up MSYS2 MinGW-W64
@@ -26,7 +27,6 @@ jobs:
           mingw-w64-x86_64-curl
           mingw-w64-x86_64-libdeflate
           mingw-w64-x86_64-toolchain
-          mingw-w64-x86_64-tools-git
           mingw-w64-x86_64-xz
           mingw-w64-x86_64-zlib
     - name: Compile htslib
@@ -43,5 +43,6 @@ jobs:
       run: |
         export PATH="/mingw64/bin:$PATH:/c/Program Files/Git/bin"
         export MSYSTEM=MINGW64
+        test "$(git rev-parse HEAD)" = 9d61dec33876111285d27dc113523b690e4fa9ce
         make test-shlib-exports && make check
 
