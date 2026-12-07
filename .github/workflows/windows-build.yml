@@ -27,6 +27,7 @@ jobs:
           mingw-w64-x86_64-curl
           mingw-w64-x86_64-libdeflate
           mingw-w64-x86_64-toolchain
+          mingw-w64-x86_64-tools
           mingw-w64-x86_64-xz
           mingw-w64-x86_64-zlib
     - name: Compile htslib
