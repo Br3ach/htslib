@@ -68,6 +68,7 @@ shlib-exports-*.txt
 /test/test_bgzf_queue_failure
 /test/test_bgzf_encode_failure
 /test/test_sam_close_failure
+/test/test_sam_parser_failure
 /test/test_cram_threaded_failure
 /test/test_vcf_index_boundary
 /test/test_bgzf_reader_failure
