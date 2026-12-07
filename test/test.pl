@@ -1207,8 +1207,9 @@ sub test_htsfile_close
 {
     my ($opts) = @_;
     my $test = 'test_htsfile_close';
+    my $is_windows = $^O =~ /^(?:MSWin32|cygwin|msys)$/i;
 
-    unless (-c '/dev/full' && -w '/dev/full') {
+    unless ($is_windows || (-c '/dev/full' && -w '/dev/full')) {
         print "$test: .. skipping (/dev/full unavailable)\n\n";
         return;
     }
@@ -1232,6 +1233,12 @@ sub test_htsfile_close
         } else {
             failed($opts, "$test $name normal output",
                    "status $ret, stderr: " . ($err // ''));
+        }
+
+        # A Windows compatibility layer can expose /dev/full without ENOSPC.
+        if ($is_windows) {
+            print "$test $name close failure: .. skipping (/dev/full on Windows)\n\n";
+            next;
         }
 
         ($ret, $out, $err) = _cmd3("$cmd > /dev/full");
