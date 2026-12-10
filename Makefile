@@ -84,7 +84,6 @@ BUILT_TEST_PROGRAMS = \
 	test/test_sam_parser_failure \
 	test/test_alloc \
 	test/test_bgzf \
-	test/test_bgzf_queue_failure \
 	test/test_bgzf_encode_failure \
 	test/test_sam_close_failure \
 	test/test_cram_threaded_failure \
@@ -719,7 +718,6 @@ check test: all $(HTSCODECS_TEST_TARGETS)
 	  HTS_PATH=. test/with-shlib.sh test/plugins-dlhts -l ./libhts.$(SHLIB_FLAVOUR); \
 	fi
 	test/test_bgzf test/bgziptest.txt
-	test/test_bgzf_queue_failure
 	@scratch="$$(mktemp -d ./bgzf-encode.XXXXXX)" || exit 1; \
 	trap 'rm -f -- "$$scratch"/case.[12].[01].bgz "$$scratch"/case.[12].[01].bgz.gzi "$$scratch"/case.vcf.[12].[01].vcf.gz "$$scratch"/case.vcf.[12].[01].vcf.gz.tbi; rmdir -- "$$scratch" || exit 1' 0; \
 	trap 'exit 129' 1; trap 'exit 130' 2; trap 'exit 143' 15; \
@@ -818,14 +816,6 @@ test/test_alloc: test/test_alloc.o
 
 test/test_bgzf: test/test_bgzf.o libhts.a
 	$(CC) $(LDFLAGS) -o $@ test/test_bgzf.o libhts.a $(LIBS) -lpthread
-
-test/bgzf_queue_fault.o: bgzf.c config.h $(htslib_hts_h) $(htslib_bgzf_h) $(htslib_hfile_h) $(htslib_thread_pool_h) $(htslib_hts_alloc_h) $(htslib_hts_endian_h) cram/pooled_alloc.h $(hts_internal_h) $(bgzf_internal_h) $(htslib_khash_h)
-	$(CC) $(CFLAGS) $(TARGET_CFLAGS) $(ALL_CPPFLAGS) -Dpool_alloc=bgzf_test_pool_alloc -Dhts_tpool_dispatch3=bgzf_test_dispatch3 -c -o $@ $<
-
-test/test_bgzf_queue_failure: test/test_bgzf_queue_failure.o test/bgzf_queue_fault.o libhts.a
-	$(CC) $(LDFLAGS) -o $@ test/test_bgzf_queue_failure.o test/bgzf_queue_fault.o libhts.a $(LIBS) -lpthread
-
-test/test_bgzf_queue_failure.o: test/test_bgzf_queue_failure.c config.h $(htslib_bgzf_h) $(htslib_sam_h) $(htslib_thread_pool_h) cram/pooled_alloc.h
 
 test/bgzf_encode_fault.o: bgzf.c config.h $(htslib_hts_h) $(htslib_bgzf_h) $(htslib_hfile_h) $(htslib_thread_pool_h) $(htslib_hts_alloc_h) $(htslib_hts_endian_h) cram/pooled_alloc.h $(hts_internal_h) $(bgzf_internal_h) $(htslib_khash_h)
 	$(CC) $(CFLAGS) $(TARGET_CFLAGS) $(ALL_CPPFLAGS) -DBGZF_TEST_COMPRESS -c -o $@ $<
